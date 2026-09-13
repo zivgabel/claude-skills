@@ -1,0 +1,126 @@
+<!DOCTYPE html>
+<html lang="he" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>מגדלי הצלה בישראל — ניווט מהיר</title>
+<meta name="description" content="כל תחנות ומגדלי ההצלה בחופי ישראל, עם ניווט בוויז בלחיצה אחת ושיתוף מיקום לכוננים.">
+<meta name="theme-color" content="#0b4f6c">
+<meta name="color-scheme" content="light dark">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="assets/icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="assets/icon-180.png">
+<link rel="stylesheet" href="assets/styles.css">
+</head>
+<body>
+
+<!-- מסך ביניים לקישור ניווט משותף (?nav=<id>) -->
+<div id="navGate" class="nav-gate" hidden>
+  <div class="nav-gate__card">
+    <div class="nav-gate__icon" aria-hidden="true">🛟</div>
+    <h1 class="nav-gate__title" id="navGateTitle">פותח ניווט…</h1>
+    <p class="nav-gate__sub" id="navGateSub"></p>
+    <div class="nav-gate__actions">
+      <a id="navGateWaze" class="btn btn--primary btn--lg" href="#">פתח בוויז</a>
+      <a id="navGateMaps" class="btn btn--ghost" href="#" target="_blank" rel="noopener">Google Maps</a>
+      <button id="navGateBack" class="btn btn--ghost" type="button">לרשימת המגדלים</button>
+    </div>
+    <p class="nav-gate__hint">אם וויז לא נפתח מעצמו — לחצו על "פתח בוויז".</p>
+  </div>
+</div>
+
+<div id="app" class="app">
+  <header class="topbar">
+    <div class="topbar__row">
+      <div class="brand">
+        <span class="brand__mark" aria-hidden="true">🛟</span>
+        <div>
+          <h1 class="brand__title">מגדלי הצלה בישראל</h1>
+          <p class="brand__sub">ניווט ושיתוף מהיר לכוננים</p>
+        </div>
+      </div>
+      <button id="btnNear" class="btn btn--near" type="button" title="מיין לפי המרחק ממני">
+        <span aria-hidden="true">📍</span> הקרוב אליי
+      </button>
+    </div>
+
+    <div class="search">
+      <input id="q" class="search__input" type="search" inputmode="search"
+             placeholder="חיפוש: שם מגדל, חוף, עיר…" autocomplete="off"
+             aria-label="חיפוש מגדל הצלה">
+      <button id="qClear" class="search__clear" type="button" hidden aria-label="נקה חיפוש">✕</button>
+    </div>
+
+    <div class="filters">
+      <label class="field">
+        <span class="field__label">אזור ברירת מחדל</span>
+        <select id="district" class="field__select" aria-label="בחירת אזור">
+          <option value="all">כל הארץ</option>
+        </select>
+      </label>
+      <label class="field field--grow">
+        <span class="field__label">רשות / עיר</span>
+        <select id="muni" class="field__select" aria-label="בחירת רשות מקומית">
+          <option value="all">הכול</option>
+        </select>
+      </label>
+    </div>
+
+    <div class="chips" role="group" aria-label="סינון">
+      <button class="chip chip--toggle" id="chipDeclared" type="button" aria-pressed="true">רק תחנות הצלה מאוישות</button>
+      <button class="chip" data-sea="all" type="button">כל הימים</button>
+      <button class="chip" data-sea="med" type="button">ים תיכון</button>
+      <button class="chip" data-sea="kinneret" type="button">כינרת</button>
+      <button class="chip" data-sea="deadsea" type="button">ים המלח</button>
+      <button class="chip" data-sea="redsea" type="button">ים סוף</button>
+    </div>
+  </header>
+
+  <main class="main">
+    <div id="statusLine" class="status-line" role="status" aria-live="polite"></div>
+    <ul id="list" class="list"></ul>
+    <button id="more" class="btn btn--more" type="button" hidden>טען עוד תוצאות</button>
+    <p id="empty" class="empty" hidden></p>
+  </main>
+
+  <footer class="footer">
+    <p>
+      מקור הנתונים: <a href="https://data.gov.il/dataset/beach" target="_blank" rel="noopener">משרד הפנים — "חופים ותחנות הצלה"</a>,
+      דרך data.gov.il. נקודות הציון הומרו מרשת ישראל החדשה (ITM) ל‑WGS84 ומייצגות את מרכז קטע החוף של התחנה.
+    </p>
+    <p class="footer__warn">
+      הכלי נועד לסיוע בהתמצאות בלבד. אימות מיקום סופי ותיאום מבצעי — מול המוקד.
+    </p>
+    <p id="dataStamp" class="footer__stamp"></p>
+  </footer>
+</div>
+
+<!-- גיליון פרטי תחנה -->
+<div id="sheet" class="sheet" hidden>
+  <div class="sheet__backdrop" data-close></div>
+  <div class="sheet__panel" role="dialog" aria-modal="true" aria-labelledby="sheetTitle">
+    <button class="sheet__close" type="button" data-close aria-label="סגור">✕</button>
+    <h2 id="sheetTitle" class="sheet__title"></h2>
+    <p id="sheetSub" class="sheet__sub"></p>
+    <div id="sheetBadges" class="badges"></div>
+
+    <div class="sheet__actions">
+      <a id="sheetWaze" class="btn btn--primary btn--lg" href="#" target="_blank" rel="noopener">ניווט בוויז</a>
+      <a id="sheetMaps" class="btn btn--ghost" href="#" target="_blank" rel="noopener">Google Maps</a>
+    </div>
+
+    <div class="sheet__share">
+      <button id="sheetShare" class="btn btn--share" type="button">שיתוף לכונן</button>
+      <a id="sheetWa" class="btn btn--wa" href="#" target="_blank" rel="noopener">WhatsApp</a>
+      <button id="sheetCopy" class="btn btn--ghost" type="button">העתק קישור ניווט</button>
+    </div>
+
+    <dl id="sheetFacts" class="facts"></dl>
+  </div>
+</div>
+
+<div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+
+<script src="assets/app.js"></script>
+</body>
+</html>
