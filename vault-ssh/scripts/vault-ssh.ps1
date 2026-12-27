@@ -1,10 +1,17 @@
 #Requires -Version 5.1
 <#
   vault-ssh.ps1 — sign a local SSH public key with HashiCorp Vault's SSH CA
-  to produce a short-lived (1 day) SSH certificate.
+  to produce a short-lived (10 hours) SSH certificate.
 
-  Credentials come from ~/.vaultrc (shell format: `export VAULT_ADDR=...` /
-  `export VAULT_TOKEN=...`). Signing engine mount defaults to `ssh-client-signer2`.
+  Settings come from ~/.vaultrc (shell format): `export VAULT_ADDR=...` is required,
+  `export SSH_MOUNT=...` and `export SSH_ROLE=...` are optional defaults.
+
+  Login: the script uses the Vault token in ~/.vault-token (the Vault CLI's own token
+  file, also written by `vault login`) when it is a valid GitHub login. Otherwise it
+  logs in to Vault with the GitHub CLI's token (`gh auth token`) and saves the new
+  Vault token there. A VAULT_TOKEN in ~/.vaultrc or in the environment is ignored on
+  purpose: the signing role stamps the GitHub login of the calling token onto the
+  certificate, and a root or AppRole token has none.
 
   Commands:
     status              - check Vault reachability + token validity
@@ -13,12 +20,12 @@
                           or emit MULTIPLE_KEYS for the caller to disambiguate.
 
   Machine-readable output contract (first token of a line):
-    NO_VAULTRC          (exit 2)  ~/.vaultrc missing or lacks VAULT_ADDR/VAULT_TOKEN
-    VAULT_UNREACHABLE   (exit 6)  network/TLS error talking to Vault
-    TOKEN_INVALID       (exit 7)  token expired / denied
+    NO_VAULTRC          (exit 2)  ~/.vaultrc missing or lacks VAULT_ADDR
+    VAULT_UNREACHABLE   (exit 6)  network/TLS error, or blocked before reaching Vault
+    TOKEN_INVALID       (exit 7)  no valid GitHub login to Vault, and logging in failed
     NO_KEYS             (exit 4)  no *.pub under ~/.ssh
     MULTIPLE_KEYS       (exit 3)  more than one key and none specified (list follows)
-    NO_ROLE             (exit 5)  no signer role found and none specified
+    NO_ROLE             (exit 5)  no signer role configured or found, and none specified
     MULTIPLE_ROLES      (exit 5)  more than one role and none specified (list follows)
     SIGN_FAILED <msg>   (exit 8)  Vault rejected the signing request
     SIGNED <certPath>   (exit 0)  success; certificate written next to the key
@@ -33,55 +40,115 @@ param(
     [string]$KeyPath,
 
     [string]$Role = $env:VAULT_SSH_ROLE,
-    [string]$Mount = $(if ($env:VAULT_SSH_MOUNT) { $env:VAULT_SSH_MOUNT } else { 'ssh-client-signer2' }),
-    [string]$Ttl = $(if ($env:VAULT_SSH_TTL) { $env:VAULT_SSH_TTL } else { '24h' })
+    [string]$Mount = $env:VAULT_SSH_MOUNT,
+    [string]$Ttl = $(if ($env:VAULT_SSH_TTL) { $env:VAULT_SSH_TTL } else { '10h' })
 )
 
 $ErrorActionPreference = 'Stop'
 $SshDir = Join-Path $HOME '.ssh'
 $VaultRc = Join-Path $HOME '.vaultrc'
+$TokenFile = $(if ($env:VAULT_SSH_TOKEN_FILE) { $env:VAULT_SSH_TOKEN_FILE } else { Join-Path $HOME '.vault-token' })
 
+# Reads settings only. A VAULT_TOKEN line in the file is ignored.
 function Read-VaultRc {
     if (-not (Test-Path $VaultRc)) {
         Write-Output "NO_VAULTRC (~/.vaultrc not found)"
         exit 2
     }
-    $addr = $null; $token = $null
+    $vals = @{}
     foreach ($line in Get-Content $VaultRc) {
-        if ($line -match '^\s*(?:export\s+)?VAULT_ADDR\s*=\s*(.+?)\s*$') {
-            $addr = $Matches[1].Trim('"').Trim("'")
-        }
-        elseif ($line -match '^\s*(?:export\s+)?VAULT_TOKEN\s*=\s*(.+?)\s*$') {
-            $token = $Matches[1].Trim('"').Trim("'")
+        if ($line -match '^\s*(?:export\s+)?(VAULT_ADDR|SSH_MOUNT|SSH_ROLE)\s*=\s*(.+?)\s*$') {
+            $vals[$Matches[1]] = $Matches[2].Trim('"').Trim("'")
         }
     }
-    if (-not $addr -or -not $token) {
-        Write-Output "NO_VAULTRC (VAULT_ADDR or VAULT_TOKEN missing in ~/.vaultrc)"
+    if (-not $vals['VAULT_ADDR']) {
+        Write-Output "NO_VAULTRC (VAULT_ADDR missing in ~/.vaultrc)"
         exit 2
     }
-    return @{ Addr = $addr.TrimEnd('/'); Token = $token }
+    return @{ Addr = $vals['VAULT_ADDR'].TrimEnd('/'); Mount = $vals['SSH_MOUNT']; Role = $vals['SSH_ROLE']; Token = $null }
 }
 
+function Get-StatusCode($err) {
+    $resp = $err.Exception.Response
+    if ($resp) { return [int]$resp.StatusCode }
+    return 0
+}
+
+# Calls Vault with the current token. Throws on any HTTP error; callers decide.
+# The token travels in a request header inside this process, never on a command line.
 function Invoke-Vault {
     param([string]$Method, [string]$Path, [hashtable]$Body)
     $uri = "$($script:V.Addr)/v1/$Path"
     $headers = @{ 'X-Vault-Token' = $script:V.Token }
+    if ($Body) {
+        return Invoke-RestMethod -Method $Method -Uri $uri -Headers $headers `
+            -Body ($Body | ConvertTo-Json -Compress) -ContentType 'application/json'
+    }
+    return Invoke-RestMethod -Method $Method -Uri $uri -Headers $headers
+}
+
+# True when the current token is a valid Vault token that came from a GitHub login.
+function Test-Token {
+    if (-not $script:V.Token) { return $false }
     try {
-        if ($Body) {
-            return Invoke-RestMethod -Method $Method -Uri $uri -Headers $headers `
-                -Body ($Body | ConvertTo-Json -Compress) -ContentType 'application/json'
-        }
-        return Invoke-RestMethod -Method $Method -Uri $uri -Headers $headers
+        $r = Invoke-Vault -Method 'Get' -Path 'auth/token/lookup-self'
     }
     catch {
-        $resp = $_.Exception.Response
-        if ($resp -and ($resp.StatusCode.value__ -in 401, 403)) {
-            Write-Output "TOKEN_INVALID ($($resp.StatusCode.value__): token expired or lacks permission)"
-            exit 7
+        $code = Get-StatusCode $_
+        if ($code -eq 0) {
+            Write-Output "VAULT_UNREACHABLE ($($_.Exception.Message))"
+            exit 6
         }
-        # Re-throw so callers can decide (e.g. role listing may 403 legitimately)
-        throw
+        return $false
     }
+    $script:Who = $r.data.display_name
+    $script:TokenTtl = $r.data.ttl
+    return ($script:Who -like 'github-*')
+}
+
+# Logs in to Vault with the GitHub CLI's token and saves the Vault token.
+function Invoke-GitHubLogin {
+    if (-not (Get-Command gh -ErrorAction SilentlyContinue)) {
+        $script:LoginErr = 'the GitHub CLI (gh) is not installed'
+        return $false
+    }
+    $ghToken = (& gh auth token 2>$null | Out-String).Trim()
+    if (-not $ghToken) {
+        $script:LoginErr = 'gh has no token (run: gh auth login)'
+        return $false
+    }
+    try {
+        $r = Invoke-RestMethod -Method 'Post' -Uri "$($script:V.Addr)/v1/auth/github/login" `
+            -Body (@{ token = $ghToken } | ConvertTo-Json -Compress) -ContentType 'application/json'
+    }
+    catch {
+        $code = Get-StatusCode $_
+        if ($code -eq 0) {
+            Write-Output "VAULT_UNREACHABLE ($($_.Exception.Message))"
+            exit 6
+        }
+        $script:LoginErr = "Vault answered HTTP $code to the GitHub login (the gh token needs the read:org scope, and the account must be in the org; HTTP 403 with an HTML page means the office network or VPN is needed)"
+        return $false
+    }
+    finally { $ghToken = $null }
+    if (-not $r.auth.client_token) {
+        $script:LoginErr = 'Vault returned no token'
+        return $false
+    }
+    $script:V.Token = $r.auth.client_token
+    [System.IO.File]::WriteAllText($TokenFile, $script:V.Token, (New-Object System.Text.ASCIIEncoding))
+    if ($IsLinux -or $IsMacOS) { & chmod 600 $TokenFile }
+    return $true
+}
+
+function Confirm-Login {
+    $script:Who = $null; $script:TokenTtl = $null; $script:LoginErr = $null
+    if (Test-Path $TokenFile) { $script:V.Token = (Get-Content -Raw $TokenFile).Trim() }
+    if (Test-Token) { return }
+    if ((Invoke-GitHubLogin) -and (Test-Token)) { return }
+    $why = if ($script:LoginErr) { $script:LoginErr } else { 'not a GitHub login' }
+    Write-Output "TOKEN_INVALID (no valid GitHub login to Vault in $TokenFile, and a new login failed: $why)"
+    exit 7
 }
 
 function Get-PublicKeys {
@@ -105,22 +172,19 @@ function Get-Roles {
     }
 }
 
-# --- Load credentials for every command ---
+# --- Load settings and make sure there is a GitHub login, for every command ---
 $script:V = Read-VaultRc
+# precedence: parameter, then VAULT_SSH_* env, then ~/.vaultrc, then the default
+if (-not $Mount) { $Mount = $(if ($script:V.Mount) { $script:V.Mount } else { 'ssh-client-signer2' }) }
+if (-not $Role) { $Role = $script:V.Role }
+Confirm-Login
 
 switch ($Command) {
 
     'status' {
-        try {
-            $r = Invoke-Vault -Method 'Get' -Path 'auth/token/lookup-self'
-            $ttlLeft = $r.data.ttl
-            Write-Output "OK (Vault $($script:V.Addr) reachable; token valid, ttl ${ttlLeft}s)"
-            exit 0
-        }
-        catch {
-            Write-Output "VAULT_UNREACHABLE ($($_.Exception.Message))"
-            exit 6
-        }
+        $roleShown = if ($Role) { $Role } else { '<not set>' }
+        Write-Output "OK (Vault $($script:V.Addr) reachable; logged in as $($script:Who), token ttl $($script:TokenTtl)s; role $roleShown, mount $Mount)"
+        exit 0
     }
 
     'list' {

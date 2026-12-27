@@ -1,7 +1,7 @@
 {
   "name": "vault-ssh",
-  "description": "Sign a local SSH key with HashiCorp Vault's SSH CA to mint a short-lived (1 day) SSH certificate. Reads credentials from ~/.vaultrc, auto-detects the key (suggesting the default) and signer role, and drops the cert next to the key. Use proactively when an SSH connection fails on a missing/expired certificate.",
-  "version": "1.0.0",
+  "description": "Sign a local SSH key with HashiCorp Vault's SSH CA to mint a short-lived (10 hours) SSH certificate. Signs as the user's own GitHub login to Vault (no stored root token), reads the address, mount and role from ~/.vaultrc, and drops the cert next to the key. Use proactively when an SSH connection fails on a missing/expired certificate.",
+  "version": "1.1.0",
   "author": {
     "name": "Ziv Gabel"
   }
