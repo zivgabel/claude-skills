@@ -1,10 +1,18 @@
 #!/usr/bin/env bash
 # vault-ssh.sh — sign a local SSH public key with HashiCorp Vault's SSH CA
-# to produce a short-lived (1 day) SSH certificate. POSIX/bash port of
+# to produce a short-lived (10 hours) SSH certificate. POSIX/bash port of
 # vault-ssh.ps1; same output contract and exit codes.
 #
-# Credentials come from ~/.vaultrc (shell format: `export VAULT_ADDR=...` /
-# `export VAULT_TOKEN=...`). Signing engine mount defaults to ssh-client-signer2.
+# Settings come from ~/.vaultrc (shell format): `export VAULT_ADDR=...` is required,
+# `export SSH_MOUNT=...` and `export SSH_ROLE=...` are optional defaults.
+#
+# Login: the script uses the Vault token in ~/.vault-token (the Vault CLI's own token
+# file, also written by `vault login` and `sk`) when it is a valid GitHub login.
+# Otherwise it logs in to Vault with the GitHub CLI's token (`gh auth token`) and saves
+# the new Vault token there. A VAULT_TOKEN in ~/.vaultrc or in the environment is
+# ignored on purpose: the signing role stamps the GitHub login of the calling token
+# onto the certificate, and a root or AppRole token has none.
+# No token is ever put on a command line: curl gets it on stdin.
 #
 # Usage:
 #   vault-ssh.sh status
@@ -12,12 +20,12 @@
 #   vault-ssh.sh sign [key.pub] [--role NAME] [--mount NAME] [--ttl DUR]
 #
 # Output contract (first token of a line):
-#   NO_VAULTRC        (exit 2)  ~/.vaultrc missing or lacks VAULT_ADDR/VAULT_TOKEN
-#   VAULT_UNREACHABLE (exit 6)  network/TLS error talking to Vault
-#   TOKEN_INVALID     (exit 7)  token expired / denied
+#   NO_VAULTRC        (exit 2)  ~/.vaultrc missing or lacks VAULT_ADDR
+#   VAULT_UNREACHABLE (exit 6)  network/TLS error, or blocked before reaching Vault
+#   TOKEN_INVALID     (exit 7)  no valid GitHub login to Vault, and logging in failed
 #   NO_KEYS           (exit 4)  no *.pub under ~/.ssh
 #   MULTIPLE_KEYS     (exit 3)  more than one key and none specified (list follows)
-#   NO_ROLE           (exit 5)  no signer role found and none specified
+#   NO_ROLE           (exit 5)  no signer role configured or found, and none specified
 #   MULTIPLE_ROLES    (exit 5)  more than one role and none specified (list follows)
 #   SIGN_FAILED <msg> (exit 8)  Vault rejected the signing request
 #   SIGNED <certPath> (exit 0)  success; certificate written next to the key
@@ -26,9 +34,10 @@ set -u
 
 SSH_DIR="${HOME}/.ssh"
 VAULTRC="${HOME}/.vaultrc"
+TOKEN_FILE="${VAULT_SSH_TOKEN_FILE:-${HOME}/.vault-token}"
 
-MOUNT="${VAULT_SSH_MOUNT:-ssh-client-signer2}"
-TTL="${VAULT_SSH_TTL:-24h}"
+MOUNT="${VAULT_SSH_MOUNT:-}"
+TTL="${VAULT_SSH_TTL:-10h}"
 ROLE="${VAULT_SSH_ROLE:-}"
 KEYARG=""
 
@@ -86,34 +95,88 @@ for k in (d.get("data") or {}).get("keys") or []: print(k)' 2>/dev/null ;;
   esac
 }
 
-# --- read credentials ---
+# --- read settings (never a token) ---
 read_vaultrc() {
   [ -f "$VAULTRC" ] || { echo "NO_VAULTRC (~/.vaultrc not found)"; exit 2; }
-  VAULT_ADDR=""; VAULT_TOKEN=""
+  VAULT_ADDR=""; SSH_MOUNT=""; SSH_ROLE=""
   # shellcheck disable=SC1090
   . "$VAULTRC" 2>/dev/null || true
+  unset VAULT_TOKEN
   VAULT_ADDR="${VAULT_ADDR%/}"
-  if [ -z "${VAULT_ADDR:-}" ] || [ -z "${VAULT_TOKEN:-}" ]; then
-    echo "NO_VAULTRC (VAULT_ADDR or VAULT_TOKEN missing in ~/.vaultrc)"; exit 2
-  fi
+  [ -n "${VAULT_ADDR:-}" ] || { echo "NO_VAULTRC (VAULT_ADDR missing in ~/.vaultrc)"; exit 2; }
+  # precedence: flag, then VAULT_SSH_* env, then ~/.vaultrc, then the default
+  MOUNT="${MOUNT:-${SSH_MOUNT:-ssh-client-signer2}}"
+  ROLE="${ROLE:-${SSH_ROLE:-}}"
 }
 
 # vault <METHOD> <path> [json-body]  -> sets HTTP_CODE, RESP
+# The token goes to curl in a config line on stdin, so it never shows in `ps`.
+TOKEN=""
 vault_call() {
   local method="$1" path="$2" body="${3:-}"
   local out
   if [ -n "$body" ]; then
-    out=$(curl -sS -m 30 -w $'\n%{http_code}' -X "$method" \
-      -H "X-Vault-Token: ${VAULT_TOKEN}" -H 'Content-Type: application/json' \
+    out=$(printf 'header = "X-Vault-Token: %s"\n' "$TOKEN" | curl -sS -m 30 -K - -w $'\n%{http_code}' -X "$method" \
+      -H 'Content-Type: application/json' \
       --data "$body" "${VAULT_ADDR}/v1/${path}" 2>/dev/null) || {
         echo "VAULT_UNREACHABLE (curl failed contacting ${VAULT_ADDR})"; exit 6; }
   else
-    out=$(curl -sS -m 30 -w $'\n%{http_code}' -X "$method" \
-      -H "X-Vault-Token: ${VAULT_TOKEN}" "${VAULT_ADDR}/v1/${path}" 2>/dev/null) || {
+    out=$(printf 'header = "X-Vault-Token: %s"\n' "$TOKEN" | curl -sS -m 30 -K - -w $'\n%{http_code}' -X "$method" \
+      "${VAULT_ADDR}/v1/${path}" 2>/dev/null) || {
         echo "VAULT_UNREACHABLE (curl failed contacting ${VAULT_ADDR})"; exit 6; }
   fi
   HTTP_CODE="${out##*$'\n'}"
   RESP="${out%$'\n'*}"
+  # An error page that is not Vault's JSON comes from the proxy in front of Vault.
+  case "$HTTP_CODE" in
+    403|503) case "$RESP" in "{"*) ;; *)
+      echo "VAULT_UNREACHABLE (HTTP ${HTTP_CODE} from the proxy in front of ${VAULT_ADDR}; connect to the office network or VPN)"; exit 6 ;; esac ;;
+  esac
+}
+
+# --- login ---
+WHO=""; TOKEN_TTL=""; LOGIN_ERR=""
+
+# check_token: 0 when $TOKEN is a valid Vault token that came from a GitHub login
+check_token() {
+  [ -n "$TOKEN" ] || return 1
+  vault_call GET auth/token/lookup-self
+  [ "$HTTP_CODE" = "200" ] || { RESP=""; return 1; }
+  WHO="$(json_str "$RESP" .data.display_name)"
+  TOKEN_TTL="$(json_str "$RESP" .data.ttl)"
+  RESP=""   # the answer contains the token itself; do not keep it around
+  case "$WHO" in github-*) return 0 ;; esac
+  return 1
+}
+
+# github_login: log in to Vault with the GitHub CLI's token; save the Vault token
+github_login() {
+  command -v gh >/dev/null 2>&1 || { LOGIN_ERR="the GitHub CLI (gh) is not installed"; return 1; }
+  local gh_token out code resp
+  gh_token="$(gh auth token 2>/dev/null)" || true
+  [ -n "$gh_token" ] || { LOGIN_ERR="gh has no token (run: gh auth login)"; return 1; }
+  out=$(printf '{"token":"%s"}' "$gh_token" | curl -sS -m 30 -w $'\n%{http_code}' -X POST \
+    -H 'Content-Type: application/json' --data @- "${VAULT_ADDR}/v1/auth/github/login" 2>/dev/null) || {
+      echo "VAULT_UNREACHABLE (curl failed contacting ${VAULT_ADDR})"; exit 6; }
+  gh_token=""
+  code="${out##*$'\n'}"; resp="${out%$'\n'*}"
+  if [ "$code" != "200" ]; then
+    case "$resp" in "{"*) LOGIN_ERR="Vault answered HTTP ${code} to the GitHub login (the gh token needs the read:org scope, and the account must be in the org)" ;;
+      *) echo "VAULT_UNREACHABLE (HTTP ${code} from the proxy in front of ${VAULT_ADDR}; connect to the office network or VPN)"; exit 6 ;; esac
+    return 1
+  fi
+  TOKEN="$(json_str "$resp" .auth.client_token)"; resp=""; out=""
+  [ -n "$TOKEN" ] || { LOGIN_ERR="Vault returned no token"; return 1; }
+  ( umask 077; printf '%s' "$TOKEN" > "$TOKEN_FILE" ) && chmod 600 "$TOKEN_FILE"
+}
+
+ensure_login() {
+  TOKEN=""
+  [ -f "$TOKEN_FILE" ] && TOKEN="$(tr -d '\r\n' < "$TOKEN_FILE")"
+  check_token && return 0
+  if github_login && check_token; then return 0; fi
+  echo "TOKEN_INVALID (no valid GitHub login to Vault in ${TOKEN_FILE}, and a new login failed: ${LOGIN_ERR:-not a GitHub login})"
+  exit 7
 }
 
 # list public keys (excluding *-cert.pub), default-first preference marker
@@ -138,24 +201,16 @@ get_roles() {
     200) ROLES_STATE=ok;   ROLES_LIST="$(json_list_keys "$RESP")" ;;
     403) ROLES_STATE=deny; ROLES_LIST="" ;;
     404) ROLES_STATE=none; ROLES_LIST="" ;;
-    401) echo "TOKEN_INVALID (401: token expired or lacks permission)"; exit 7 ;;
     *)   ROLES_STATE=deny; ROLES_LIST="" ;;
   esac
 }
 
 read_vaultrc
+ensure_login
 
 case "$CMD" in
   status)
-    vault_call GET auth/token/lookup-self
-    if [ "$HTTP_CODE" = "200" ]; then
-      ttl="$(json_str "$RESP" .data.ttl)"
-      echo "OK (Vault ${VAULT_ADDR} reachable; token valid, ttl ${ttl}s)"; exit 0
-    elif [ "$HTTP_CODE" = "401" ] || [ "$HTTP_CODE" = "403" ]; then
-      echo "TOKEN_INVALID (${HTTP_CODE}: token expired or denied)"; exit 7
-    else
-      echo "VAULT_UNREACHABLE (HTTP ${HTTP_CODE} from ${VAULT_ADDR})"; exit 6
-    fi
+    echo "OK (Vault ${VAULT_ADDR} reachable; logged in as ${WHO}, token ttl ${TOKEN_TTL}s; role ${ROLE:-<not set>}, mount ${MOUNT})"; exit 0
     ;;
 
   list)
